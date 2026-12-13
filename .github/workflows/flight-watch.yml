@@ -1,0 +1,33 @@
+name: flight-watch
+
+on:
+  schedule:
+    - cron: "0 1 * * 1,4"   # 逢星期一、四 09:00（澳門時間）
+  workflow_dispatch: {}      # 可以喺 GitHub 手動撳「Run workflow」測試
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Run flight watch
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASS: ${{ secrets.MAIL_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python flight_watch.py
+      - name: Save price history
+        run: |
+          git config user.name "flight-bot"
+          git config user.email "flight-bot@users.noreply.github.com"
+          git add history.csv
+          git diff --staged --quiet || git commit -m "update price history"
+          git push
