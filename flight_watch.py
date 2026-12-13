@@ -40,8 +40,8 @@ DESTS = {
 API = "https://serpapi.com/search.json"
 
 
-def cheapest(origin, dest):
-    params = {
+def base_params(origin, dest):
+    return {
         "engine": "google_flights",
         "departure_id": origin,
         "arrival_id": dest,
@@ -54,7 +54,10 @@ def cheapest(origin, dest):
         "hl": "zh-TW",
         "api_key": os.environ["SERPAPI_KEY"],
     }
-    data = requests.get(API, params=params, timeout=60).json()
+
+
+def cheapest(origin, dest):
+    data = requests.get(API, params=base_params(origin, dest), timeout=60).json()
     flights = (data.get("best_flights") or []) + (data.get("other_flights") or [])
     flights = [
         f for f in flights
@@ -80,6 +83,7 @@ def cheapest(origin, dest):
             "typ_high": typ[1],
             "dep": ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:],
             "link": link,
+            "token": f.get("departure_token"),
         }
 
     best = pack(min(flights, key=lambda x: x["price"]))
@@ -90,6 +94,24 @@ def cheapest(origin, dest):
     else:
         best["direct"] = None
     return best
+
+
+def return_leg(origin, dest, token):
+    params = base_params(origin, dest)
+    params["departure_token"] = token
+    data = requests.get(API, params=params, timeout=60).json()
+    fl = (data.get("best_flights") or []) + (data.get("other_flights") or [])
+    fl = [f for f in fl if f.get("price")]
+    if not fl:
+        return None
+    f = min(fl, key=lambda x: x["price"])
+    legs = f.get("flights", [])
+    return {
+        "price": f["price"],
+        "airline": "/".join(dict.fromkeys(l.get("airline", "?") for l in legs)),
+        "dep": ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:],
+        "stops": max(len(legs) - 1, 0),
+    }
 
 
 def load_history():
@@ -113,8 +135,30 @@ def save_history(rows):
 LEVEL = {"low": "🟢偏低", "typical": "🟡一般", "high": "🔴偏高"}
 
 
+LCC_KEYS = ("快運", "酷航", "虎航", "樂桃", "捷星")   # 廉航關鍵字，價錢通常未包寄艙行李
+
+
+def flags(r):
+    out = []
+    dep = r.get("dep") or ""
+    if dep[:2].isdigit() and (int(dep[:2]) < 7 or int(dep[:2]) >= 22):
+        out.append("⚠️深夜/清早")
+    if any(k in r["airline"] for k in LCC_KEYS):
+        out.append("⚠️廉航或未計行李")
+    return " ".join(out)
+
+
 def card(price, route, r, reasons):
     n = ADULTS + CHILDREN
+    prev = r.get("prev")
+    chg = ""
+    if prev is not None and prev != price:
+        chg = f"較上次 ▼{prev - price:,}" if price < prev else f"較上次 ▲{price - prev:,}"
+    ret = r.get("ret")
+    retline = (
+        f'<div style="font-size:13px;opacity:.7">回程 {ret["dep"]} 起飛 {ret["airline"]} {flags(ret)}</div>'
+        if ret else ""
+    )
     stops = "直飛" if r["stops"] == 0 else f"{r['stops']}轉"
     why = " ".join("🔔" + x for x in reasons)
     link = f'<a href="{r["link"]}">開 Google Flights</a>' if r["link"] else ""
@@ -122,11 +166,33 @@ def card(price, route, r, reasons):
         '<div style="border:1px solid rgba(128,128,128,.4);border-radius:10px;'
         'padding:10px 12px;margin:8px 0">'
         f'<div><b style="font-size:20px">{price:,}</b> '
-        f'<span style="opacity:.7">約 {price // n:,}/人 {LEVEL.get(r["level"], "")}</span></div>'
+        f'<span style="opacity:.7">約 {price // n:,}/人 {LEVEL.get(r["level"], "")} {chg}</span></div>'
         f'<div style="font-size:16px;margin:2px 0">{route}｜{r["airline"]}｜{stops} {r["hours"]}h</div>'
-        f'<div style="font-size:13px;opacity:.7">去程 {r["dep"]} 起飛 {why} {link}</div>'
+        f'<div style="font-size:13px;opacity:.7">去程 {r["dep"]} 起飛 {flags(r)} {why} {link}</div>'
+        f'{retline}'
         '</div>'
     )
+
+
+def by_dest(results):
+    n = ADULTS + CHILDREN
+    groups = {}
+    for p, rt, r, _ in results:
+        groups.setdefault(rt.split("→")[1], []).append((p, rt, r))
+    lines = []
+    for dest, items in sorted(groups.items(), key=lambda kv: min(i[0] for i in kv[1])):
+        p, rt, r = min(items, key=lambda i: i[0])
+        stops = "直飛" if r["stops"] == 0 else f"{r['stops']}轉"
+        directs = [(i[2]["direct"]["price"], i[1]) for i in items if i[2]["direct"]]
+        dtxt = ""
+        if directs:
+            dp, drt = min(directs)
+            dtxt = f"｜直飛最平 {dp:,}（{drt.split('→')[0]}）"
+        lines.append(
+            f"<div style='font-size:14px'>{dest}｜{p:,}（{p // n:,}/人）"
+            f"{rt.split('→')[0]}出發 {stops}{dtxt}</div>"
+        )
+    return lines
 
 
 def main():
@@ -147,6 +213,8 @@ def main():
             if r["level"] == "low":
                 reasons.append("Google 標示偏低")
             past = hist.get(route, [])
+            r["prev"] = int(past[-1]) if past else None
+            r["o"], r["d"] = o, d
             if len(past) >= MIN_HISTORY and r["price"] <= min(past):
                 reasons.append("歷史新低")
             results.append((r["price"], route, r, reasons))
@@ -157,26 +225,43 @@ def main():
         for _, route, r, _ in results
     ])
 
+    for _, route, r, _ in results[:TOP_N]:   # 頭幾名先補查回程時間
+        if r.get("token"):
+            try:
+                r["ret"] = return_leg(r["o"], r["d"], r["token"])
+            except Exception as e:
+                print(f"回程查詢失敗 {route}: {e}")
+
     days_left = (dt.date.fromisoformat(OUT_DATE) - today).days
     alerts = [x for x in results if x[3]]
     deadline = days_left <= DEADLINE_DAYS
 
     head = f"{ADULTS}大{CHILDREN}小｜{OUT_DATE}~{RET_DATE}｜距出發 {days_left} 日｜{CURRENCY} 全家來回"
-    parts = [f"<div style='font-size:14px;opacity:.8'>{head}</div>"]
+    cnt = lambda k: sum(1 for _, _, r, _ in results if r["level"] == k)
+    verdict = f"Google 判斷（整體）：🔴偏高 {cnt('high')}｜🟡一般 {cnt('typical')}｜🟢偏低 {cnt('low')} 條路線"
+    parts = [
+        f"<div style='font-size:14px;opacity:.8'>{head}</div>",
+        f"<div style='font-size:13px;opacity:.7'>{verdict}</div>",
+    ]
     if deadline:
         parts.append(f"<div>⏰ 離出發只剩 {days_left} 日，已到最後購買期限。</div>")
     parts += [card(*x) for x in results[:TOP_N]]
+    parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>各目的地最平（澳門、香港合計）</div>")
+    parts += by_dest(results)
     if results[TOP_N:]:
-        parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>其他</div>")
+        parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>其他選擇</div>")
         parts += [
-            f"<div style='font-size:14px'>{p:,}｜{rt}｜{r['airline']}｜"
+            f"<div style='font-size:14px'>{rt}｜{p:,}（{p // (ADULTS + CHILDREN):,}/人）｜{r['airline']}｜"
             f"{'直飛' if r['stops'] == 0 else str(r['stops']) + '轉'}</div>"
             for p, rt, r, _ in results[TOP_N:]
         ]
     parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>各路線最平直飛</div>")
     for p, rt, r, _ in sorted(results, key=lambda x: (x[2]["direct"] is None, (x[2]["direct"] or {}).get("price", 0))):
         d = r["direct"]
-        text = f"{d['price']:,}｜{d['airline']}｜{d['dep']} 起飛" if d else "暫無直飛"
+        text = (
+            f"{d['price']:,}（{d['price'] // (ADULTS + CHILDREN):,}/人）｜{d['airline']}｜{d['dep']} 起飛 {flags(d)}"
+            if d else "暫無直飛"
+        )
         parts.append(f"<div style='font-size:14px'>{rt}｜{text}</div>")
     body = "".join(parts)
     print(head)
