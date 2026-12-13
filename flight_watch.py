@@ -21,6 +21,9 @@ DEADLINE_DAYS = 45   # 離出發得返咁多日就提你買（經驗法則，唔
 MIN_HISTORY = 4      # 同一路線要有幾多次紀錄，先用「歷史新低」判斷
 HISTORY = "history.csv"
 DRY_RUN = bool(os.environ.get("DRY_RUN"))
+MAX_HOURS = 8
+MAX_STOPS = 1
+TOP_N = 5
 
 ORIGINS = {"MFM": "澳門", "HKG": "香港"}
 DESTS = {
