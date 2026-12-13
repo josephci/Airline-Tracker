@@ -21,9 +21,9 @@ DEADLINE_DAYS = 45   # 離出發得返咁多日就提你買（經驗法則，唔
 MIN_HISTORY = 4      # 同一路線要有幾多次紀錄，先用「歷史新低」判斷
 HISTORY = "history.csv"
 DRY_RUN = bool(os.environ.get("DRY_RUN"))
-MAX_HOURS = 8
+MAX_HOURS = 8        # 去程連轉機超過幾多個鐘就唔考慮
 MAX_STOPS = 1
-TOP_N = 5
+TOP_N = 5            # email 頂部詳細列出幾個
 
 ORIGINS = {"MFM": "澳門", "HKG": "香港"}
 DESTS = {
@@ -56,11 +56,18 @@ def cheapest(origin, dest):
     }
     data = requests.get(API, params=params, timeout=60).json()
     flights = (data.get("best_flights") or []) + (data.get("other_flights") or [])
-    flights = [f for f in flights if f.get("price")]
+    flights = [
+        f for f in flights
+        if f.get("price")
+        and len(f.get("flights", [])) - 1 <= MAX_STOPS
+        and f.get("total_duration", 0) <= MAX_HOURS * 60
+    ]
     if not flights:
         return None
     f = min(flights, key=lambda x: x["price"])
     legs = f.get("flights", [])
+    dep = ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:]
+    link = (data.get("search_metadata") or {}).get("google_flights_url", "")
     ins = data.get("price_insights") or {}
     typ = ins.get("typical_price_range") or [None, None]
     return {
@@ -71,6 +78,8 @@ def cheapest(origin, dest):
         "level": ins.get("price_level") or "",   # Google 自己嘅判斷：low / typical / high
         "typ_low": typ[0],
         "typ_high": typ[1],
+        "dep": dep,
+        "link": link,
     }
 
 
@@ -90,6 +99,25 @@ def save_history(rows):
         if new:
             w.writerow(["date", "route", "price", "level", "typ_low", "typ_high"])
         w.writerows(rows)
+
+
+LEVEL = {"low": "🟢偏低", "typical": "🟡一般", "high": "🔴偏高"}
+
+
+def card(price, route, r, reasons):
+    n = ADULTS + CHILDREN
+    stops = "直飛" if r["stops"] == 0 else f"{r['stops']}轉"
+    why = " ".join("🔔" + x for x in reasons)
+    link = f'<a href="{r["link"]}">開 Google Flights</a>' if r["link"] else ""
+    return (
+        '<div style="border:1px solid rgba(128,128,128,.4);border-radius:10px;'
+        'padding:10px 12px;margin:8px 0">'
+        f'<div><b style="font-size:20px">{price:,}</b> '
+        f'<span style="opacity:.7">約 {price // n:,}/人 {LEVEL.get(r["level"], "")}</span></div>'
+        f'<div style="font-size:16px;margin:2px 0">{route}｜{r["airline"]}｜{stops} {r["hours"]}h</div>'
+        f'<div style="font-size:13px;opacity:.7">去程 {r["dep"]} 起飛 {why} {link}</div>'
+        '</div>'
+    )
 
 
 def main():
@@ -124,19 +152,22 @@ def main():
     alerts = [x for x in results if x[3]]
     deadline = days_left <= DEADLINE_DAYS
 
-    lines = [f"{ADULTS}大{CHILDREN}小｜{OUT_DATE}~{RET_DATE}｜距出發 {days_left} 日｜單位 {CURRENCY}", ""]
-    for price, route, r, reasons in results[:15]:
-        mark = "🔔" if reasons else "  "
-        typ = f"（Google 一般價 {r['typ_low']}~{r['typ_high']}）" if r["typ_low"] else ""
-        why = "｜" + "、".join(reasons) if reasons else ""
-        lines.append(
-            f"{mark}{price:>7}  {route}  {r['airline']}  "
-            f"{'直飛' if r['stops'] == 0 else str(r['stops']) + '轉'}  {r['hours']}h  {typ}{why}"
-        )
+    head = f"{ADULTS}大{CHILDREN}小｜{OUT_DATE}~{RET_DATE}｜距出發 {days_left} 日｜{CURRENCY} 全家來回"
+    parts = [f"<div style='font-size:14px;opacity:.8'>{head}</div>"]
     if deadline:
-        lines += ["", f"⏰ 離出發只剩 {days_left} 日，已到你設定嘅最後購買期限。"]
-    body = "\n".join(lines)
-    print(body)
+        parts.append(f"<div>⏰ 離出發只剩 {days_left} 日，已到最後購買期限。</div>")
+    parts += [card(*x) for x in results[:TOP_N]]
+    if results[TOP_N:]:
+        parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>其他</div>")
+        parts += [
+            f"<div style='font-size:14px'>{p:,}｜{rt}｜{r['airline']}｜"
+            f"{'直飛' if r['stops'] == 0 else str(r['stops']) + '轉'}</div>"
+            for p, rt, r, _ in results[TOP_N:]
+        ]
+    body = "".join(parts)
+    print(head)
+    for p, rt, r, rs in results:
+        print(p, rt, r["airline"], r["stops"], r["hours"], r["level"], rs)
 
     if not results:
         return
@@ -151,7 +182,7 @@ def main():
     if DRY_RUN:
         print("\n[DRY_RUN] subject:", subject)
         return
-    msg = MIMEText(body, "plain", "utf-8")
+    msg = MIMEText(body, "html", "utf-8")
     msg["Subject"] = subject
     msg["From"] = os.environ["MAIL_USER"]
     msg["To"] = os.environ["MAIL_TO"]
