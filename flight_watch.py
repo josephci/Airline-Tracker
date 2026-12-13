@@ -64,23 +64,32 @@ def cheapest(origin, dest):
     ]
     if not flights:
         return None
-    f = min(flights, key=lambda x: x["price"])
-    legs = f.get("flights", [])
-    dep = ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:]
     link = (data.get("search_metadata") or {}).get("google_flights_url", "")
     ins = data.get("price_insights") or {}
     typ = ins.get("typical_price_range") or [None, None]
-    return {
-        "price": f["price"],
-        "airline": "/".join(dict.fromkeys(l.get("airline", "?") for l in legs)),
-        "stops": max(len(legs) - 1, 0),
-        "hours": round(f.get("total_duration", 0) / 60, 1),
-        "level": ins.get("price_level") or "",   # Google 自己嘅判斷：low / typical / high
-        "typ_low": typ[0],
-        "typ_high": typ[1],
-        "dep": dep,
-        "link": link,
-    }
+
+    def pack(f):
+        legs = f.get("flights", [])
+        return {
+            "price": f["price"],
+            "airline": "/".join(dict.fromkeys(l.get("airline", "?") for l in legs)),
+            "stops": max(len(legs) - 1, 0),
+            "hours": round(f.get("total_duration", 0) / 60, 1),
+            "level": ins.get("price_level") or "",   # Google 自己嘅判斷：low / typical / high
+            "typ_low": typ[0],
+            "typ_high": typ[1],
+            "dep": ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:],
+            "link": link,
+        }
+
+    best = pack(min(flights, key=lambda x: x["price"]))
+    nonstop = [f for f in flights if len(f.get("flights", [])) == 1]
+    if nonstop:
+        best["direct"] = pack(min(nonstop, key=lambda x: x["price"]))
+        best["direct"]["level"] = ""   # Google 嘅偏高/偏低係針對最平嗰班，唔適用直飛
+    else:
+        best["direct"] = None
+    return best
 
 
 def load_history():
@@ -164,6 +173,11 @@ def main():
             f"{'直飛' if r['stops'] == 0 else str(r['stops']) + '轉'}</div>"
             for p, rt, r, _ in results[TOP_N:]
         ]
+    parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>各路線最平直飛</div>")
+    for p, rt, r, _ in sorted(results, key=lambda x: (x[2]["direct"] is None, (x[2]["direct"] or {}).get("price", 0))):
+        d = r["direct"]
+        text = f"{d['price']:,}｜{d['airline']}｜{d['dep']} 起飛" if d else "暫無直飛"
+        parts.append(f"<div style='font-size:14px'>{rt}｜{text}</div>")
     body = "".join(parts)
     print(head)
     for p, rt, r, rs in results:
