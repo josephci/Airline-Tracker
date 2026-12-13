@@ -24,6 +24,8 @@ DRY_RUN = bool(os.environ.get("DRY_RUN"))
 MAX_HOURS = 8        # 去程連轉機超過幾多個鐘就唔考慮
 MAX_STOPS = 1
 TOP_N = 5            # email 頂部詳細列出幾個
+OUT_WINDOW = (6, 11)    # 去程起飛時段（24 小時制，包頭包尾）：06:00–11:59；設 None 就唔限
+RET_WINDOW = (12, 18)   # 回程起飛時段：12:00–18:59；設 None 就唔限
 
 ORIGINS = {"MFM": "澳門", "HKG": "香港"}
 DESTS = {
@@ -40,7 +42,7 @@ DESTS = {
 API = "https://serpapi.com/search.json"
 
 
-def base_params(origin, dest):
+def _core_params(origin, dest):
     return {
         "engine": "google_flights",
         "departure_id": origin,
@@ -56,6 +58,24 @@ def base_params(origin, dest):
     }
 
 
+def base_params(origin, dest):
+    p = _core_params(origin, dest)
+    if OUT_WINDOW:
+        p["outbound_times"] = f"{OUT_WINDOW[0]},{OUT_WINDOW[1]}"
+    if RET_WINDOW:
+        p["return_times"] = f"{RET_WINDOW[0]},{RET_WINDOW[1]}"
+    return p
+
+
+def dep_of(f):
+    legs = f.get("flights") or [{}]
+    return ((legs[0].get("departure_airport") or {}).get("time") or "")[-5:]
+
+
+def in_window(t, win):
+    return win is None or (t[:2].isdigit() and win[0] <= int(t[:2]) <= win[1])
+
+
 def cheapest(origin, dest):
     data = requests.get(API, params=base_params(origin, dest), timeout=60).json()
     flights = (data.get("best_flights") or []) + (data.get("other_flights") or [])
@@ -64,6 +84,7 @@ def cheapest(origin, dest):
         if f.get("price")
         and len(f.get("flights", [])) - 1 <= MAX_STOPS
         and f.get("total_duration", 0) <= MAX_HOURS * 60
+        and in_window(dep_of(f), OUT_WINDOW)
     ]
     if not flights:
         return None
@@ -101,7 +122,7 @@ def return_leg(origin, dest, token):
     params["departure_token"] = token
     data = requests.get(API, params=params, timeout=60).json()
     fl = (data.get("best_flights") or []) + (data.get("other_flights") or [])
-    fl = [f for f in fl if f.get("price")]
+    fl = [f for f in fl if f.get("price") and in_window(dep_of(f), RET_WINDOW)]
     if not fl:
         return None
     f = min(fl, key=lambda x: x["price"])
@@ -155,8 +176,9 @@ def card(price, route, r, reasons):
     if prev is not None and prev != price:
         chg = f"較上次 ▼{prev - price:,}" if price < prev else f"較上次 ▲{price - prev:,}"
     ret = r.get("ret")
+    note = f"｜配此回程實價 {ret['price']:,}" if ret and ret["price"] != price else ""
     retline = (
-        f'<div style="font-size:13px;opacity:.7">回程 {ret["dep"]} 起飛 {ret["airline"]} {flags(ret)}</div>'
+        f'<div style="font-size:13px;opacity:.7">回程 {ret["dep"]} 起飛 {ret["airline"]} {flags(ret)}{note}</div>'
         if ret else ""
     )
     stops = "直飛" if r["stops"] == 0 else f"{r['stops']}轉"
@@ -199,6 +221,7 @@ def main():
     hist = load_history()   # 必須喺寫入今次結果之前讀
     today = dt.date.today()
     results = []
+    missing = []
     for o, oname in ORIGINS.items():
         for d, dname in DESTS.items():
             route = f"{oname}→{dname}"
@@ -208,6 +231,7 @@ def main():
                 print(f"失敗 {route}: {e}")
                 continue
             if not r:
+                missing.append(route)
                 continue
             reasons = []
             if r["level"] == "low":
@@ -236,7 +260,10 @@ def main():
     alerts = [x for x in results if x[3]]
     deadline = days_left <= DEADLINE_DAYS
 
-    head = f"{ADULTS}大{CHILDREN}小｜{OUT_DATE}~{RET_DATE}｜距出發 {days_left} 日｜{CURRENCY} 全家來回"
+    wtxt = ""
+    if OUT_WINDOW and RET_WINDOW:
+        wtxt = f"｜去程 {OUT_WINDOW[0]}–{OUT_WINDOW[1] + 1} 時、回程 {RET_WINDOW[0]}–{RET_WINDOW[1] + 1} 時起飛"
+    head = f"{ADULTS}大{CHILDREN}小｜{OUT_DATE}~{RET_DATE}｜距出發 {days_left} 日｜{CURRENCY} 全家來回{wtxt}"
     cnt = lambda k: sum(1 for _, _, r, _ in results if r["level"] == k)
     verdict = f"Google 判斷（整體）：🔴偏高 {cnt('high')}｜🟡一般 {cnt('typical')}｜🟢偏低 {cnt('low')} 條路線"
     parts = [
@@ -248,6 +275,8 @@ def main():
     parts += [card(*x) for x in results[:TOP_N]]
     parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>各目的地最平（澳門、香港合計）</div>")
     parts += by_dest(results)
+    if missing:
+        parts.append(f"<div style='font-size:13px;opacity:.7'>冇符合時段／條件：{'、'.join(missing)}</div>")
     if results[TOP_N:]:
         parts.append("<div style='margin-top:12px;font-size:13px;opacity:.7'>其他選擇</div>")
         parts += [
