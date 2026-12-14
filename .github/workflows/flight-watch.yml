@@ -2,7 +2,7 @@ name: flight-watch
 
 on:
   schedule:
-    - cron: "0 1 * * 1,4"   # 逢星期一、四 09:00（澳門時間）
+    - cron: "17 1 * * 1,4"   # 逢星期一、四 09:00（澳門時間）
   workflow_dispatch: {}      # 可以喺 GitHub 手動撳「Run workflow」測試
 
 permissions:
