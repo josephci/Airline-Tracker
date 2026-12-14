@@ -76,8 +76,13 @@ def in_window(t, win):
     return win is None or (t[:2].isdigit() and win[0] <= int(t[:2]) <= win[1])
 
 
+ERRORS = []
+
+
 def cheapest(origin, dest):
     data = requests.get(API, params=base_params(origin, dest), timeout=60).json()
+    if data.get("error"):
+        ERRORS.append(f"{origin}→{dest}: {data['error']}")
     flights = (data.get("best_flights") or []) + (data.get("other_flights") or [])
     flights = [
         f for f in flights
@@ -298,13 +303,21 @@ def main():
         print(p, rt, r["airline"], r["stops"], r["hours"], r["level"], rs)
 
     if not results:
-        return
-    best = results[0]
-    if alerts:
+        errs = "<br>".join(dict.fromkeys(ERRORS)) or "冇錯誤訊息（所有路線都冇符合條件嘅班次）"
+        body = (
+            f"<div><b>今次冇搵到任何符合條件嘅班次。</b></div>"
+            f"<div style='font-size:13px;margin-top:8px'>API 訊息：<br>{errs}</div>"
+            f"<div style='font-size:13px;margin-top:8px'>可嘗試：放寬 OUT_WINDOW／RET_WINDOW，或設為 None。</div>"
+        )
+        subject = "⚠️ 機票監察｜今次冇結果"
+    elif alerts:
+        best = results[0]
         subject = f"🔔 機票可以買｜{alerts[0][1]} {alerts[0][0]}"
     elif deadline:
+        best = results[0]
         subject = f"⏰ 機票最後期限｜最平 {best[1]} {best[0]}"
     else:
+        best = results[0]
         subject = f"機票監察｜最平 {best[1]} {best[0]}（未係買入時機）"
 
     if DRY_RUN:
